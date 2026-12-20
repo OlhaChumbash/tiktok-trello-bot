@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import tempfile
@@ -10,6 +11,7 @@ import requests
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
+from aiohttp import web
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -22,7 +24,12 @@ TRELLO_TOKEN = os.environ["TRELLO_TOKEN"].strip()
 TRELLO_BOARD_ID = os.environ["TRELLO_BOARD_ID"].strip()
 TRELLO_FALLBACK_LIST_ID = os.environ.get("TRELLO_FALLBACK_LIST_ID", "").strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip().strip("\"'").removeprefix("models/")
+GEMINI_MODEL = (
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    .strip()
+    .strip("\"'")
+    .removeprefix("models/")
+)
 TIKTOK_URL_RE = re.compile(r"https?://(?:www\.|vm\.|vt\.|m\.)?tiktok\.com/\S+")
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
@@ -30,7 +37,7 @@ dp = Dispatcher()
 
 
 def get_trello_lists() -> list[dict]:
-    """Возвращает открытые колонки доски Trello."""
+    """Повертає відкриті колонки дошки Trello."""
     resp = requests.get(
         f"https://api.trello.com/1/boards/{TRELLO_BOARD_ID}/lists",
         params={
@@ -45,7 +52,7 @@ def get_trello_lists() -> list[dict]:
 
 
 def download_tiktok_media(url: str, workdir: Path) -> tuple[str, Path | None]:
-    """Скачивает видео и возвращает (метаданные, путь к видеофайлу)."""
+    """Завантажує відео та повертає (метадані, шлях до відеофайлу)."""
     out_template = str(workdir / "video.%(ext)s")
     ydl_opts = {
         "outtmpl": out_template,
@@ -80,19 +87,21 @@ def extract_recipe_with_gemini(
     video_path: Path | None,
     lists: list[dict],
 ) -> dict:
-    """Извлекает рецепт и выбирает подходящую колонку Trello."""
-    lists_formatted = "\n".join(f'- id: "{lst["id"]}", name: "{lst["name"]}"' for lst in lists)
+    """Витягує рецепт і обирає відповідну колонку Trello."""
+    lists_formatted = "\n".join(
+        f'- id: "{lst["id"]}", name: "{lst["name"]}"' for lst in lists
+    )
 
     prompt = (
-        "Ты — кулинарный ассистент. Извлеки рецепт из материалов видео TikTok "
-        "и выбери наиболее подходящую колонку Trello из списка.\n"
-        "Верни ТОЛЬКО валидный JSON без markdown-ограждений со схемой:\n"
+        "Ти — кулінарний асистент. Витягни рецепт із матеріалів відео TikTok "
+        "та обери найбільш підхожу колонку Trello зі списку.\n"
+        "Поверни ЛИШЕ валідний JSON без markdown-обгорток за схемою:\n"
         '{"is_recipe": true, "title": "string", "ingredients": ["string"], '
         '"steps": ["string"], "tags": ["string"], "list_id": "string|null"}\n'
-        "Если это не рецепт, верни {\"is_recipe\": false}.\n\n"
-        f"Доступные колонки Trello:\n{lists_formatted}\n\n"
-        f"Ссылка: {url}\n"
-        f"Метаданные:\n{meta_text}"
+        'Якщо це не рецепт, поверни {"is_recipe": false}.\n\n'
+        f"Доступні колонки Trello:\n{lists_formatted}\n\n"
+        f"Посилання: {url}\n"
+        f"Метадані:\n{meta_text}"
     )
 
     contents: list = [prompt]
@@ -129,7 +138,7 @@ def create_trello_recipe_card(
     source_url: str,
     lists: list[dict],
 ) -> tuple[str, str]:
-    """Создаёт карточку в нужной колонке Trello и чек-лист ингредиентов."""
+    """Створює картку в потрібній колонці Trello та чекліст інгредієнтів."""
     valid_lists = {lst["id"]: lst["name"] for lst in lists}
     chosen_list_id = recipe.get("list_id")
     if chosen_list_id not in valid_lists:
@@ -138,7 +147,7 @@ def create_trello_recipe_card(
         elif lists:
             chosen_list_id = lists[0]["id"]
         else:
-            raise RuntimeError("На доске Trello не найдено ни одной открытой колонки.")
+            raise RuntimeError("На дошці Trello не знайдено жодної відкритої колонки.")
 
     tags = recipe.get("tags") or []
     steps = recipe.get("steps") or []
@@ -148,11 +157,11 @@ def create_trello_recipe_card(
     if tags:
         desc_lines.append("Теги: " + ", ".join(f"#{t.lstrip('#')}" for t in tags))
         desc_lines.append("")
-    desc_lines.append("### Приготовление")
+    desc_lines.append("### Приготування")
     for i, step in enumerate(steps, start=1):
         desc_lines.append(f"{i}. {step}")
     desc_lines.append("")
-    desc_lines.append(f"Источник: {source_url}")
+    desc_lines.append(f"Джерело: {source_url}")
 
     card_resp = requests.post(
         "https://api.trello.com/1/cards",
@@ -160,7 +169,7 @@ def create_trello_recipe_card(
             "key": TRELLO_API_KEY,
             "token": TRELLO_TOKEN,
             "idList": chosen_list_id,
-            "name": recipe.get("title") or "Рецепт из TikTok",
+            "name": recipe.get("title") or "Рецепт з TikTok",
             "desc": "\n".join(desc_lines),
         },
         timeout=20,
@@ -175,7 +184,7 @@ def create_trello_recipe_card(
             params={
                 "key": TRELLO_API_KEY,
                 "token": TRELLO_TOKEN,
-                "name": "Ингредиенты",
+                "name": "Інгредієнти",
             },
             timeout=20,
         )
@@ -200,11 +209,11 @@ def create_trello_recipe_card(
 async def handle_message(message: Message) -> None:
     match = TIKTOK_URL_RE.search(message.text or "")
     if not match:
-        await message.answer("Пришлите ссылку на видео в TikTok с рецептом.")
+        await message.answer("Надішліть посилання на відео в TikTok з рецептом.")
         return
 
     url = match.group(0)
-    status = await message.answer("Скачиваю видео и разбираю рецепт...")
+    status = await message.answer("Завантажую відео та розбираю рецепт...")
 
     try:
         lists = await asyncio.to_thread(get_trello_lists)
@@ -218,22 +227,41 @@ async def handle_message(message: Message) -> None:
             )
 
         if not recipe.get("is_recipe"):
-            await status.edit_text("Похоже, это видео не содержит рецепта.")
+            await status.edit_text("Схоже, це відео не містить рецепта.")
             return
 
         card_url, list_name = await asyncio.to_thread(
             create_trello_recipe_card, recipe, url, lists
         )
         await status.edit_text(
-            f"Готово! Карточка добавлена в колонку «{list_name}»: {card_url}"
+            f"Готово! Картку додано до колонки «{list_name}»: {card_url}"
         )
     except Exception as exc:
-        await status.edit_text(f"Не удалось обработать видео: {exc}")
+        await status.edit_text(f"Не вдалося обробити відео: {exc}")
+
+
+async def start_health_server() -> web.AppRunner:
+    """Легкий HTTP-сервер для health-check на Render."""
+    app = web.Application()
+    app.router.add_get("/", lambda request: web.Response(text="ok"))
+    app.router.add_get("/health", lambda request: web.Response(text="ok"))
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    return runner
 
 
 async def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    runner = await start_health_server()
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
