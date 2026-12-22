@@ -86,6 +86,7 @@ def extract_recipe_with_gemini(
     meta_text: str,
     video_path: Path | None,
     lists: list[dict],
+    screenshot_path: Path | None = None,
 ) -> dict:
     """Витягує рецепт і обирає відповідну колонку Trello."""
     lists_formatted = "\n".join(
@@ -116,6 +117,14 @@ def extract_recipe_with_gemini(
             if uploaded_file.state.name == "ACTIVE":
                 contents.append(uploaded_file)
 
+        if screenshot_path and screenshot_path.exists():
+            contents.append(
+                types.Part.from_bytes(
+                    data=screenshot_path.read_bytes(),
+                    mime_type="image/jpeg",
+                )
+            )
+
         response = gemini_client.models.generate_content(
             model=GEMINI_MODEL,
             contents=contents,
@@ -133,12 +142,39 @@ def extract_recipe_with_gemini(
                 pass
 
 
+def set_trello_card_cover(card_id: str, image_path: Path) -> None:
+    """Завантажує зображення в картку Trello та робить його обкладинкою."""
+    with image_path.open("rb") as f:
+        att_resp = requests.post(
+            f"https://api.trello.com/1/cards/{card_id}/attachments",
+            params={
+                "key": TRELLO_API_KEY,
+                "token": TRELLO_TOKEN,
+            },
+            files={"file": (image_path.name, f)},
+            timeout=30,
+        )
+    att_resp.raise_for_status()
+    attachment_id = att_resp.json()["id"]
+
+    cover_resp = requests.put(
+        f"https://api.trello.com/1/cards/{card_id}",
+        params={
+            "key": TRELLO_API_KEY,
+            "token": TRELLO_TOKEN,
+            "idAttachmentCover": attachment_id,
+        },
+        timeout=20,
+    )
+    cover_resp.raise_for_status()
+
+
 def create_trello_recipe_card(
     recipe: dict,
     source_url: str,
     lists: list[dict],
-) -> tuple[str, str]:
-    """Створює картку в потрібній колонці Trello та чекліст інгредієнтів."""
+) -> tuple[str, str, str]:
+    """Створює картку в потрібній колонці Trello з інгредієнтами в описі."""
     valid_lists = {lst["id"]: lst["name"] for lst in lists}
     chosen_list_id = recipe.get("list_id")
     if chosen_list_id not in valid_lists:
@@ -157,6 +193,15 @@ def create_trello_recipe_card(
     if tags:
         desc_lines.append("Теги: " + ", ".join(f"#{t.lstrip('#')}" for t in tags))
         desc_lines.append("")
+
+    if ingredients:
+        desc_lines.append("### Інгредієнти")
+        desc_lines.append("```text")
+        for item in ingredients:
+            desc_lines.append(f"- {item}")
+        desc_lines.append("```")
+        desc_lines.append("")
+
     desc_lines.append("### Приготування")
     for i, step in enumerate(steps, start=1):
         desc_lines.append(f"{i}. {step}")
@@ -176,37 +221,70 @@ def create_trello_recipe_card(
     )
     card_resp.raise_for_status()
     card = card_resp.json()
-    card_id = card["id"]
 
-    if ingredients:
-        cl_resp = requests.post(
-            f"https://api.trello.com/1/cards/{card_id}/checklists",
-            params={
-                "key": TRELLO_API_KEY,
-                "token": TRELLO_TOKEN,
-                "name": "Інгредієнти",
-            },
-            timeout=20,
+    return card["url"], valid_lists[chosen_list_id], card["id"]
+
+
+async def _process_recipe(
+    status: Message,
+    url: str,
+    cover_path: Path | None = None,
+) -> None:
+    """Спільний пайплайн обробки TikTok-посилання та створення картки Trello."""
+    lists = await asyncio.to_thread(get_trello_lists)
+    with tempfile.TemporaryDirectory() as tmp:
+        workdir = Path(tmp)
+        meta_text, video_path = await asyncio.to_thread(
+            download_tiktok_media, url, workdir
         )
-        cl_resp.raise_for_status()
-        checklist_id = cl_resp.json()["id"]
+        recipe = await asyncio.to_thread(
+            extract_recipe_with_gemini,
+            url,
+            meta_text,
+            video_path,
+            lists,
+            cover_path,
+        )
 
-        for item in ingredients:
-            requests.post(
-                f"https://api.trello.com/1/checklists/{checklist_id}/checkItems",
-                params={
-                    "key": TRELLO_API_KEY,
-                    "token": TRELLO_TOKEN,
-                    "name": str(item)[:200],
-                },
-                timeout=20,
-            ).raise_for_status()
+        if not recipe.get("is_recipe"):
+            await status.edit_text("Схоже, це відео не містить рецепта.")
+            return
 
-    return card["url"], valid_lists[chosen_list_id]
+        card_url, list_name, card_id = await asyncio.to_thread(
+            create_trello_recipe_card, recipe, url, lists
+        )
+        if cover_path and cover_path.exists():
+            await asyncio.to_thread(set_trello_card_cover, card_id, cover_path)
+
+    await status.edit_text(
+        f"Готово! Картку додано до колонки «{list_name}»: {card_url}"
+    )
+
+
+@dp.message(F.photo)
+async def handle_photo_recipe(message: Message, bot: Bot) -> None:
+    """Обробляє скріншот із посиланням на TikTok у підписі."""
+    caption = message.caption or ""
+    match = TIKTOK_URL_RE.search(caption)
+    if not match:
+        await message.answer("Додайте посилання на TikTok у підписі до скріншота.")
+        return
+
+    url = match.group(0)
+    status = await message.answer("Завантажую скріншот і розбираю рецепт...")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cover_path = Path(tmp) / "cover.jpg"
+            await bot.download(message.photo[-1], destination=cover_path)
+            await _process_recipe(status, url, cover_path=cover_path)
+    except Exception as exc:
+        await status.edit_text(f"Не вдалося обробити запит: {exc}")
 
 
 @dp.message(F.text)
-async def handle_message(message: Message) -> None:
+async def handle_text_recipe(message: Message) -> None:
+    """Обробляє текстове повідомлення з посиланням на TikTok."""
     match = TIKTOK_URL_RE.search(message.text or "")
     if not match:
         await message.answer("Надішліть посилання на відео в TikTok з рецептом.")
@@ -216,26 +294,7 @@ async def handle_message(message: Message) -> None:
     status = await message.answer("Завантажую відео та розбираю рецепт...")
 
     try:
-        lists = await asyncio.to_thread(get_trello_lists)
-        with tempfile.TemporaryDirectory() as tmp:
-            workdir = Path(tmp)
-            meta_text, video_path = await asyncio.to_thread(
-                download_tiktok_media, url, workdir
-            )
-            recipe = await asyncio.to_thread(
-                extract_recipe_with_gemini, url, meta_text, video_path, lists
-            )
-
-        if not recipe.get("is_recipe"):
-            await status.edit_text("Схоже, це відео не містить рецепта.")
-            return
-
-        card_url, list_name = await asyncio.to_thread(
-            create_trello_recipe_card, recipe, url, lists
-        )
-        await status.edit_text(
-            f"Готово! Картку додано до колонки «{list_name}»: {card_url}"
-        )
+        await _process_recipe(status, url, cover_path=None)
     except Exception as exc:
         await status.edit_text(f"Не вдалося обробити відео: {exc}")
 
